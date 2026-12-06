@@ -1,15 +1,21 @@
 const STORAGE_API_KEY = "rak_api_base_url";
 const STORAGE_HISTORY_KEY = "rak_download_history";
 
-let apiBase = localStorage.getItem(STORAGE_API_KEY) || "";
+// The live site is connected to its backend through the same-origin /api
+// proxy (see _worker.js), so the default base is empty. The settings modal
+// can still override it for testing a different backend in this browser.
+const DEFAULT_API_BASE = "";
+
+let apiBase = localStorage.getItem(STORAGE_API_KEY) || DEFAULT_API_BASE;
 let selectedQuality = "1080p";
 let bulkQueue = [];
 let channelVideos = [];
 let lastAnalyzedUrl = "";
+let lastAnalyzedData = null;
 
 const $ = (id) => document.getElementById(id);
 
-function showToast(msg, duration = 3000) {
+function showToast(msg, duration = 3500) {
   const toast = $("toast");
   toast.textContent = msg;
   toast.classList.remove("hidden");
@@ -20,6 +26,44 @@ function showToast(msg, duration = 3000) {
 function getApiUrl(path) {
   const base = apiBase.trim().replace(/\/+$/, "");
   return `${base}${path}`;
+}
+
+async function fetchJson(path, options = {}) {
+  let res;
+  try {
+    res = await fetch(getApiUrl(path), options);
+  } catch (_) {
+    throw new Error("Server se rabta nahi ho saka. Thodi dair baad dobara koshish karein.");
+  }
+  const contentType = res.headers.get("content-type") || "";
+  let data = null;
+  if (contentType.includes("application/json")) {
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+  }
+  if (!res.ok) {
+    const detail = data && (data.detail || data.message);
+    throw new Error(detail || `Server error (${res.status}). Thodi dair baad dobara koshish karein.`);
+  }
+  if (!data) {
+    throw new Error("Server se sahi jawab nahi mila. Backend service check karein.");
+  }
+  return data;
+}
+
+async function verifyAnalyzable(url) {
+  return fetchJson("/api/analyze", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      url,
+      quality: selectedQuality,
+      remove_watermark: $("watermarkToggle").checked,
+    }),
+  });
 }
 
 function detectPlatform(url) {
@@ -87,12 +131,17 @@ function renderHistory() {
     .join("");
 }
 
-window.redownloadHistory = (index) => {
+window.redownloadHistory = async (index) => {
   const list = JSON.parse(localStorage.getItem(STORAGE_HISTORY_KEY) || "[]");
   const item = list[index];
-  if (item) {
+  if (!item) return;
+  try {
+    showToast("Link check ho raha hai...");
+    await verifyAnalyzable(item.url);
     triggerFileDownload(item.url, item.quality || selectedQuality, $("watermarkToggle").checked);
-    showToast("Starting download...");
+    showToast("Download shuru ho gaya hai");
+  } catch (err) {
+    showToast(err.message, 5000);
   }
 };
 
@@ -104,20 +153,21 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-// Health Check
+// Health Check — ONLINE only when the real backend answers with JSON.
 async function checkHealth() {
   const pill = $("statusPill");
   const text = $("statusText");
   try {
-    const res = await fetch(getApiUrl("/api/health"));
-    if (res.ok) {
+    const data = await fetchJson("/api/health");
+    if (data.status === "online" || data.status === "ok") {
       pill.classList.remove("offline");
       text.textContent = "ONLINE";
-      return;
+      return true;
     }
   } catch (_) {}
   pill.classList.add("offline");
   text.textContent = "OFFLINE";
+  return false;
 }
 
 // Tabs
@@ -147,6 +197,8 @@ $("clearSingleBtn").addEventListener("click", () => {
   $("singleUrlInput").value = "";
   $("clearSingleBtn").classList.add("hidden");
   $("singlePreviewCard").classList.add("hidden");
+  lastAnalyzedUrl = "";
+  lastAnalyzedData = null;
 });
 
 // Single Analyze
@@ -157,19 +209,10 @@ $("analyzeBtn").addEventListener("click", async () => {
   $("analyzeBtn").disabled = true;
   $("analyzeBtn").textContent = "ANALYZING...";
   try {
-    const res = await fetch(getApiUrl("/api/analyze"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url,
-        quality: selectedQuality,
-        remove_watermark: $("watermarkToggle").checked,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Analyze failed");
+    const data = await verifyAnalyzable(url);
 
     lastAnalyzedUrl = url;
+    lastAnalyzedData = data;
     $("previewThumb").src = data.thumbnail || "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='80'><rect width='100%' height='100%' fill='%2312161B'/></svg>";
     $("previewPlatformBadge").textContent = data.platform;
     $("previewTitle").textContent = data.title;
@@ -179,27 +222,41 @@ $("analyzeBtn").addEventListener("click", async () => {
     $("singlePreviewCard").classList.remove("hidden");
     showToast("Video analyzed!");
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, 5000);
   } finally {
     $("analyzeBtn").disabled = false;
     $("analyzeBtn").textContent = "ANALYZE";
   }
 });
 
-// Single Download
-function handleSingleDownload() {
+// Single Download — verify the link with the backend first, then download.
+async function handleSingleDownload() {
   const url = $("singleUrlInput").value.trim() || lastAnalyzedUrl;
   if (!url) return showToast("Please paste a video link first");
 
-  const rmWm = $("watermarkToggle").checked;
-  triggerFileDownload(url, selectedQuality, rmWm);
-  addHistory({
-    url,
-    title: $("previewTitle").textContent !== "Video Title" ? $("previewTitle").textContent : url,
-    platform: detectPlatform(url),
-    quality: selectedQuality.toUpperCase(),
-  });
-  showToast("Preparing download...");
+  const btn = $("downloadSingleBtn");
+  btn.disabled = true;
+  btn.textContent = "CHECKING...";
+  try {
+    let data = lastAnalyzedUrl === url ? lastAnalyzedData : null;
+    if (!data) data = await verifyAnalyzable(url);
+    lastAnalyzedUrl = url;
+    lastAnalyzedData = data;
+
+    triggerFileDownload(url, selectedQuality, $("watermarkToggle").checked);
+    addHistory({
+      url,
+      title: data.title || url,
+      platform: data.platform || detectPlatform(url),
+      quality: selectedQuality.toUpperCase(),
+    });
+    showToast("Download shuru ho gaya hai");
+  } catch (err) {
+    showToast(err.message, 5000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "DOWNLOAD";
+  }
 }
 
 $("downloadSingleBtn").addEventListener("click", handleSingleDownload);
@@ -223,7 +280,7 @@ function renderBulkQueue() {
         <div class="queue-icon">${platformIcon(item.platform)}</div>
         <div class="queue-meta">
           <div class="queue-name">${escapeHtml(item.name)}</div>
-          <div class="queue-sub">${escapeHtml(item.platform)} • ${escapeHtml(selectedQuality.toUpperCase())}</div>
+          <div class="queue-sub">${escapeHtml(item.platform)} • ${escapeHtml(selectedQuality.toUpperCase())}${item.error ? ` • ${escapeHtml(item.error)}` : ""}</div>
         </div>
       </div>
       <div class="queue-right">
@@ -234,22 +291,42 @@ function renderBulkQueue() {
     )
     .join("");
 
-  const doneCount = bulkQueue.filter((i) => i.status === "COMPLETED").length;
-  if (doneCount === bulkQueue.length && bulkQueue.length > 0) {
-    $("bulkCompleteText").textContent = `Bulk queue complete! ${doneCount} of ${bulkQueue.length} downloaded`;
+  const startedCount = bulkQueue.filter((i) => i.status === "STARTED").length;
+  const failedCount = bulkQueue.filter((i) => i.status === "FAILED").length;
+  const settled = bulkQueue.every((i) => i.status === "STARTED" || i.status === "FAILED");
+  if (settled && bulkQueue.length > 0) {
+    $("bulkCompleteText").textContent = `Bulk queue: ${startedCount} downloads started, ${failedCount} failed`;
     $("bulkCompleteBanner").classList.remove("hidden");
   } else {
     $("bulkCompleteBanner").classList.add("hidden");
   }
 }
 
-window.downloadBulkItem = (idx) => {
-  const item = bulkQueue[idx];
-  if (!item) return;
-  item.status = "COMPLETED";
+async function startVerifiedDownload(item) {
+  item.status = "CHECKING";
+  item.error = "";
+  renderBulkQueue();
+  const data = await verifyAnalyzable(item.url);
+  item.name = data.title || item.name;
+  item.platform = data.platform || item.platform;
   triggerFileDownload(item.url, selectedQuality, $("watermarkToggle").checked);
+  item.status = "STARTED";
   addHistory({ url: item.url, title: item.name, platform: item.platform, quality: selectedQuality.toUpperCase() });
   renderBulkQueue();
+}
+
+window.downloadBulkItem = async (idx) => {
+  const item = bulkQueue[idx];
+  if (!item) return;
+  try {
+    await startVerifiedDownload(item);
+    showToast("Download shuru ho gaya hai");
+  } catch (err) {
+    item.status = "FAILED";
+    item.error = err.message;
+    renderBulkQueue();
+    showToast(err.message, 5000);
+  }
 };
 
 $("queueAllBtn").addEventListener("click", () => {
@@ -261,7 +338,7 @@ $("queueAllBtn").addEventListener("click", () => {
 
   bulkQueue = lines.map((url, idx) => {
     const platform = detectPlatform(url);
-    return { url, platform, name: `${platform}_Video_${idx + 1}.mp4`, status: "QUEUED" };
+    return { url, platform, name: `${platform}_Video_${idx + 1}.mp4`, status: "QUEUED", error: "" };
   });
   renderBulkQueue();
   showToast(`Added ${bulkQueue.length} videos to queue`);
@@ -269,21 +346,24 @@ $("queueAllBtn").addEventListener("click", () => {
 
 $("downloadAllBtn").addEventListener("click", async () => {
   if (!bulkQueue.length) return showToast("Queue is empty");
-  for (let i = 0; i < bulkQueue.length; i++) {
-    bulkQueue[i].status = "DOWNLOADING";
-    renderBulkQueue();
-    triggerFileDownload(bulkQueue[i].url, selectedQuality, $("watermarkToggle").checked);
-    await new Promise((r) => setTimeout(r, 1100));
-    bulkQueue[i].status = "COMPLETED";
-    addHistory({
-      url: bulkQueue[i].url,
-      title: bulkQueue[i].name,
-      platform: bulkQueue[i].platform,
-      quality: selectedQuality.toUpperCase(),
-    });
-    renderBulkQueue();
+  const btn = $("downloadAllBtn");
+  btn.disabled = true;
+  let started = 0;
+  let failed = 0;
+  for (const item of bulkQueue) {
+    try {
+      await startVerifiedDownload(item);
+      started += 1;
+    } catch (err) {
+      item.status = "FAILED";
+      item.error = err.message;
+      failed += 1;
+      renderBulkQueue();
+    }
+    await new Promise((r) => setTimeout(r, 600));
   }
-  showToast("Bulk queue complete!");
+  btn.disabled = false;
+  showToast(`Bulk queue: ${started} downloads started, ${failed} failed`, 5000);
 });
 
 $("clearQueueBtn").addEventListener("click", () => {
@@ -302,7 +382,7 @@ function renderChannelGrid() {
   }
   $("channelResultsHeader").classList.remove("hidden");
   $("channelFooterBar").classList.remove("hidden");
-  $("channelFoundText").textContent = `Found ${channelVideos.length} real videos!`;
+  $("channelFoundText").textContent = `Found ${channelVideos.length} videos`;
 
   grid.innerHTML = channelVideos
     .map(
@@ -339,13 +419,19 @@ window.toggleChannelSelect = (idx, checked) => {
   }
 };
 
-window.downloadChannelSingle = (idx) => {
+window.downloadChannelSingle = async (idx) => {
   const v = channelVideos[idx];
   if (!v) return;
   const prefix = $("channelPrefixInput").value.trim();
-  triggerFileDownload(v.url, selectedQuality, $("watermarkToggle").checked, prefix);
-  addHistory({ url: v.url, title: v.title, platform: v.platform, quality: selectedQuality.toUpperCase() });
-  showToast(`Downloading: ${v.title.slice(0, 28)}...`);
+  try {
+    showToast("Link check ho raha hai...");
+    await verifyAnalyzable(v.url);
+    triggerFileDownload(v.url, selectedQuality, $("watermarkToggle").checked, prefix);
+    addHistory({ url: v.url, title: v.title, platform: v.platform, quality: selectedQuality.toUpperCase() });
+    showToast(`Download shuru: ${v.title.slice(0, 28)}...`);
+  } catch (err) {
+    showToast(err.message, 5000);
+  }
 };
 
 $("scanChannelBtn").addEventListener("click", async () => {
@@ -355,19 +441,17 @@ $("scanChannelBtn").addEventListener("click", async () => {
   $("scanChannelBtn").disabled = true;
   $("scanChannelBtn").textContent = "SCANNING ALL VIDEOS...";
   try {
-    const res = await fetch(getApiUrl("/api/channel-scan"), {
+    const data = await fetchJson("/api/channel-scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url, prefix: $("channelPrefixInput").value.trim(), limit: 200 }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Scan failed");
 
     channelVideos = (data.videos || []).map((v) => ({ ...v, selected: true }));
     renderChannelGrid();
     showToast(`Found ${channelVideos.length} videos!`);
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, 5000);
   } finally {
     $("scanChannelBtn").disabled = false;
     $("scanChannelBtn").textContent = "SCAN ALL CHANNEL VIDEOS";
@@ -388,12 +472,23 @@ $("downloadSelectedChannelBtn").addEventListener("click", async () => {
   const selected = channelVideos.filter((v) => v.selected);
   if (!selected.length) return showToast("No videos selected");
   const prefix = $("channelPrefixInput").value.trim();
-  showToast(`Starting download of ${selected.length} videos...`);
+  const btn = $("downloadSelectedChannelBtn");
+  btn.disabled = true;
+  let started = 0;
+  let failed = 0;
   for (const v of selected) {
-    triggerFileDownload(v.url, selectedQuality, $("watermarkToggle").checked, prefix);
-    addHistory({ url: v.url, title: v.title, platform: v.platform, quality: selectedQuality.toUpperCase() });
-    await new Promise((r) => setTimeout(r, 1100));
+    try {
+      await verifyAnalyzable(v.url);
+      triggerFileDownload(v.url, selectedQuality, $("watermarkToggle").checked, prefix);
+      addHistory({ url: v.url, title: v.title, platform: v.platform, quality: selectedQuality.toUpperCase() });
+      started += 1;
+    } catch (_) {
+      failed += 1;
+    }
+    await new Promise((r) => setTimeout(r, 600));
   }
+  btn.disabled = false;
+  showToast(`${started} downloads started, ${failed} failed`, 5000);
 });
 
 // History clear
@@ -409,12 +504,12 @@ $("statusPill").addEventListener("click", () => {
   $("apiModal").classList.remove("hidden");
 });
 $("closeApiBtn").addEventListener("click", () => $("apiModal").classList.add("hidden"));
-$("saveApiBtn").addEventListener("click", () => {
+$("saveApiBtn").addEventListener("click", async () => {
   apiBase = $("apiBaseInput").value.trim();
   localStorage.setItem(STORAGE_API_KEY, apiBase);
   $("apiModal").classList.add("hidden");
-  checkHealth();
-  showToast("Backend URL saved");
+  const ok = await checkHealth();
+  showToast(ok ? "Backend connected" : "Backend se rabta nahi ho saka", 5000);
 });
 
 // Register PWA Service Worker

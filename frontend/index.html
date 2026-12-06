@@ -31,9 +31,9 @@
             <p>BY REHAN ALI KHAN</p>
           </div>
         </div>
-        <button id="statusPill" class="status-pill" type="button" title="Configure Backend API URL">
+        <button id="statusPill" class="status-pill offline" type="button" title="Backend connection status">
           <span class="status-dot"></span>
-          <span id="statusText">ONLINE</span>
+          <span id="statusText">CHECKING</span>
         </button>
       </div>
     </header>
@@ -107,6 +107,7 @@
       </section>
 
       <p class="pwa-hint">ⓘ No APK needed — Add to Home Screen</p>
+      <p class="pwa-hint">Only download videos you own or have permission to download. Please respect creators and platform rules.</p>
     </main>
 
     <!-- TAB 2: BULK QUEUE -->
@@ -202,8 +203,8 @@
   <div id="apiModal" class="modal hidden">
     <div class="modal-card">
       <h3>Backend Server URL</h3>
-      <p class="card-subtitle">Set your Render / Cobalt backend URL (leave empty for same-origin).</p>
-      <input id="apiBaseInput" class="modal-input" type="url" placeholder="https://rak-downloader-api.onrender.com" />
+      <p class="card-subtitle">The live site is already connected to its backend. Only change this if you are testing a different backend.</p>
+      <input id="apiBaseInput" class="modal-input" type="url" placeholder="Leave empty for the connected backend" />
       <div class="btn-row">
         <button id="saveApiBtn" class="btn btn-lime" type="button">SAVE</button>
         <button id="closeApiBtn" class="btn btn-cyan-outline" type="button">CANCEL</button>
