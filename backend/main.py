@@ -23,13 +23,14 @@ app = FastAPI(title="RAK Downloader Suite API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Limit concurrent heavy downloads to keep Render RAM stable for 20+ users
-DOWNLOAD_SEMAPHORE = asyncio.Semaphore(int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "6")))
+# Limit concurrent heavy downloads so small/free hosting instances stay stable.
+DOWNLOAD_SEMAPHORE = asyncio.Semaphore(int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2")))
+MAX_FILESIZE_BYTES = int(os.getenv("MAX_FILESIZE_MB", "400")) * 1024 * 1024
 COBALT_API_URL = os.getenv("COBALT_API_URL", "https://api.cobalt.tools").rstrip("/")
 COBALT_API_KEY = os.getenv("COBALT_API_KEY", "")
 
@@ -113,7 +114,6 @@ def base_ydl_opts() -> dict[str, Any]:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "geo_bypass": True,
         "socket_timeout": 20,
         "retries": 3,
         "http_headers": {
@@ -170,8 +170,8 @@ async def try_cobalt(url: str, quality: str) -> Optional[dict[str, Any]]:
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    return {"status": "online", "service": "RAK Downloader Suite"}
+async def health() -> dict[str, Any]:
+    return {"status": "online", "ok": True, "service": "RAK Downloader Suite"}
 
 
 @app.post("/api/analyze")
@@ -260,6 +260,7 @@ async def channel_scan(req: ChannelScanRequest) -> JSONResponse:
                 continue
             thumbs = entry.get("thumbnails") or []
             thumb = entry.get("thumbnail") or (thumbs[-1].get("url") if thumbs else "")
+            height = entry.get("height")
             videos.append(
                 {
                     "index": idx,
@@ -271,7 +272,7 @@ async def channel_scan(req: ChannelScanRequest) -> JSONResponse:
                     "platform": platform,
                     "channel": f"@{channel_name.lstrip('@')}",
                     "filesize": format_size(entry.get("filesize") or entry.get("filesize_approx")),
-                    "quality": "1080p" if idx % 2 == 0 else "HD",
+                    "quality": f"{height}p" if height else "HD",
                 }
             )
         return JSONResponse(
@@ -312,6 +313,7 @@ async def download_video(
         def _download_ytdlp() -> tuple[Path, str]:
             opts = base_ydl_opts()
             opts["format"] = fmt
+            opts["max_filesize"] = MAX_FILESIZE_BYTES
             opts["outtmpl"] = str(tmp_dir / "%(title).70s_%(id)s.%(ext)s")
             if q_key == "mp3":
                 opts["postprocessors"] = [
